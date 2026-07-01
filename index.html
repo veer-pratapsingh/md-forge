@@ -1,0 +1,1161 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>md forge — convert files to markdown, save LLM tokens</title>
+<meta name="description" content="Convert PDFs, docx, spreadsheets and more to clean markdown in your browser. See exactly how many tokens you save vs sending the raw file to an LLM." />
+
+<!-- Conversion libraries -->
+<script src="https://cdnjs.cloudflare.com/ajax/libs/mammoth/1.7.2/mammoth.browser.min.js"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.min.js"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/xlsx/0.18.5/xlsx.full.min.js"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/turndown/7.1.2/turndown.min.js"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/PapaParse/5.4.1/papaparse.min.js"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/jszip/3.10.1/jszip.min.js"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/FileSaver.js/2.0.5/FileSaver.min.js"></script>
+
+<!-- Real tokenizer (GPT-4 cl100k_base) -->
+<script type="module">
+  try {
+    const mod = await import('https://esm.sh/gpt-tokenizer@2.4.0');
+    window.__tokenize = (text) => mod.encode(text).length;
+    window.__tokenizerReady = true;
+  } catch (e) {
+    console.warn('Real tokenizer failed to load, using approximation.', e);
+    window.__tokenizerReady = false;
+  }
+  document.dispatchEvent(new CustomEvent('tokenizer-status'));
+</script>
+
+<style>
+  :root {
+    --paper: #f4f1ea;
+    --paper-2: #ebe7dd;
+    --paper-3: #e2ddce;
+    --ink: #1a1613;
+    --ink-2: #4a4238;
+    --muted: #8a8073;
+    --rule: #d6cfc0;
+    --accent: #c8471f;
+    --accent-dim: #a83a17;
+    --ok: #4a6b3a;
+    --ok-2: #2d4425;
+    --warn: #b8891a;
+    --err: #a03020;
+  }
+
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+
+  html, body {
+    background: var(--paper);
+    color: var(--ink);
+    font-family: 'Iowan Old Style', 'Palatino Linotype', Palatino, Georgia, serif;
+    font-size: 16px;
+    line-height: 1.55;
+    -webkit-font-smoothing: antialiased;
+  }
+
+  .wrap {
+    max-width: 1180px;
+    margin: 0 auto;
+    padding: 40px 32px 80px;
+  }
+
+  /* Masthead */
+  header {
+    border-bottom: 2px solid var(--ink);
+    padding-bottom: 20px;
+    margin-bottom: 32px;
+    display: flex;
+    align-items: baseline;
+    justify-content: space-between;
+    gap: 24px;
+    flex-wrap: wrap;
+  }
+  .brand {
+    font-family: 'JetBrains Mono', 'SF Mono', Menlo, Consolas, monospace;
+    font-size: 28px;
+    font-weight: 700;
+    letter-spacing: -0.02em;
+    color: var(--ink);
+  }
+  .brand::before {
+    content: "#";
+    color: var(--accent);
+    margin-right: 6px;
+  }
+  .brand-sub {
+    font-family: 'JetBrains Mono', 'SF Mono', Menlo, Consolas, monospace;
+    font-size: 11px;
+    text-transform: uppercase;
+    letter-spacing: 0.15em;
+    color: var(--muted);
+    margin-top: 4px;
+  }
+  .meta {
+    font-family: 'JetBrains Mono', 'SF Mono', Menlo, Consolas, monospace;
+    font-size: 11px;
+    color: var(--muted);
+    text-transform: uppercase;
+    letter-spacing: 0.12em;
+    text-align: right;
+  }
+  .meta strong { color: var(--ink); font-weight: 600; }
+  .tokenizer-badge {
+    display: inline-block;
+    padding: 2px 6px;
+    background: var(--paper-2);
+    border: 1px solid var(--rule);
+    font-size: 10px;
+    margin-left: 4px;
+  }
+  .tokenizer-badge.real { border-color: var(--ok); color: var(--ok-2); }
+
+  /* Savings hero */
+  .savings-hero {
+    display: none;
+    background: var(--ink);
+    color: var(--paper);
+    padding: 32px 36px;
+    margin-bottom: 32px;
+    position: relative;
+    overflow: hidden;
+  }
+  .savings-hero.visible { display: block; }
+  .savings-hero::before {
+    content: "";
+    position: absolute;
+    top: 0; right: 0;
+    width: 6px;
+    height: 100%;
+    background: var(--accent);
+  }
+  .hero-eyebrow {
+    font-family: 'JetBrains Mono', 'SF Mono', Menlo, Consolas, monospace;
+    font-size: 11px;
+    text-transform: uppercase;
+    letter-spacing: 0.2em;
+    color: var(--muted);
+    margin-bottom: 20px;
+  }
+  .hero-grid {
+    display: grid;
+    grid-template-columns: 1.4fr 1fr 1fr 1fr;
+    gap: 24px;
+    align-items: end;
+  }
+  .hero-cell .label {
+    font-family: 'JetBrains Mono', 'SF Mono', Menlo, Consolas, monospace;
+    font-size: 10px;
+    text-transform: uppercase;
+    letter-spacing: 0.15em;
+    color: var(--muted);
+    margin-bottom: 6px;
+  }
+  .hero-cell .number {
+    font-family: 'JetBrains Mono', 'SF Mono', Menlo, Consolas, monospace;
+    font-size: 28px;
+    font-weight: 700;
+    letter-spacing: -0.02em;
+    line-height: 1;
+    color: var(--paper);
+  }
+  .hero-cell .sub {
+    font-family: 'JetBrains Mono', 'SF Mono', Menlo, Consolas, monospace;
+    font-size: 11px;
+    color: var(--muted);
+    margin-top: 4px;
+  }
+  .hero-cell.savings .number {
+    color: #a8d090;
+    font-size: 42px;
+  }
+  .hero-cell.savings .sub { color: #a8d090; }
+  .hero-cell.raw .number { color: #e8c8b8; }
+
+  .hero-arrow {
+    color: var(--accent);
+    font-family: 'JetBrains Mono', 'SF Mono', Menlo, Consolas, monospace;
+    font-size: 20px;
+    line-height: 1;
+    margin-bottom: 6px;
+  }
+
+  .hero-cost-row {
+    margin-top: 24px;
+    padding-top: 20px;
+    border-top: 1px solid #333;
+    display: flex;
+    align-items: center;
+    gap: 16px;
+    flex-wrap: wrap;
+    font-family: 'JetBrains Mono', 'SF Mono', Menlo, Consolas, monospace;
+    font-size: 12px;
+    color: var(--paper-2);
+  }
+  .cost-label { color: var(--muted); text-transform: uppercase; letter-spacing: 0.1em; font-size: 10px; }
+  .cost-value { color: #a8d090; font-weight: 700; font-size: 14px; }
+  .rate-input {
+    background: transparent;
+    border: 1px solid #444;
+    color: var(--paper);
+    padding: 4px 8px;
+    font-family: inherit;
+    font-size: 12px;
+    width: 70px;
+  }
+  .rate-input:focus { outline: 1px solid var(--accent); border-color: var(--accent); }
+  .rate-preset {
+    background: transparent;
+    border: 1px solid #444;
+    color: var(--paper-2);
+    padding: 3px 8px;
+    font-family: inherit;
+    font-size: 11px;
+    cursor: pointer;
+    text-transform: uppercase;
+    letter-spacing: 0.05em;
+  }
+  .rate-preset:hover { border-color: var(--accent); color: var(--paper); }
+  .rate-preset.active { background: var(--accent); border-color: var(--accent); color: white; }
+
+  /* Drop zone */
+  .drop {
+    border: 1.5px dashed var(--ink-2);
+    background: var(--paper-2);
+    padding: 56px 32px;
+    text-align: center;
+    cursor: pointer;
+    transition: all 0.15s ease;
+    position: relative;
+  }
+  .drop:hover, .drop.dragover {
+    border-color: var(--accent);
+    background: #f0e9dc;
+  }
+  .drop.dragover { border-style: solid; }
+  .drop-title {
+    font-size: 22px;
+    font-weight: 600;
+    margin-bottom: 8px;
+    letter-spacing: -0.01em;
+  }
+  .drop-hint {
+    color: var(--muted);
+    font-size: 14px;
+    font-family: 'JetBrains Mono', 'SF Mono', Menlo, Consolas, monospace;
+  }
+  .drop-hint .accent-key { color: var(--accent); font-weight: 700; }
+  #fileInput { display: none; }
+
+  .support-strip {
+    margin-top: 20px;
+    padding: 14px 18px;
+    border-top: 1px solid var(--rule);
+    border-bottom: 1px solid var(--rule);
+    display: flex;
+    gap: 8px 20px;
+    flex-wrap: wrap;
+    font-family: 'JetBrains Mono', 'SF Mono', Menlo, Consolas, monospace;
+    font-size: 11px;
+    color: var(--muted);
+    text-transform: uppercase;
+    letter-spacing: 0.1em;
+  }
+  .support-strip strong { color: var(--ink); }
+
+  /* Files section */
+  .section-head {
+    margin-top: 40px;
+    margin-bottom: 16px;
+    display: flex;
+    align-items: baseline;
+    justify-content: space-between;
+    border-bottom: 1px solid var(--ink);
+    padding-bottom: 8px;
+    gap: 12px;
+    flex-wrap: wrap;
+  }
+  .section-head h2 {
+    font-family: 'JetBrains Mono', 'SF Mono', Menlo, Consolas, monospace;
+    font-size: 13px;
+    text-transform: uppercase;
+    letter-spacing: 0.15em;
+    font-weight: 700;
+  }
+  .section-head h2::before { content: "§ "; color: var(--accent); }
+  .bulk-actions { display: flex; gap: 8px; }
+
+  .btn {
+    font-family: 'JetBrains Mono', 'SF Mono', Menlo, Consolas, monospace;
+    font-size: 11px;
+    text-transform: uppercase;
+    letter-spacing: 0.1em;
+    background: transparent;
+    color: var(--ink);
+    border: 1px solid var(--ink);
+    padding: 7px 14px;
+    cursor: pointer;
+    transition: all 0.1s ease;
+  }
+  .btn:hover:not(:disabled) { background: var(--ink); color: var(--paper); }
+  .btn:disabled { opacity: 0.35; cursor: not-allowed; }
+  .btn-accent {
+    background: var(--accent);
+    color: white;
+    border-color: var(--accent);
+  }
+  .btn-accent:hover:not(:disabled) {
+    background: var(--accent-dim);
+    border-color: var(--accent-dim);
+  }
+  .btn-ghost { border-color: var(--rule); color: var(--ink-2); }
+  .btn-ghost:hover:not(:disabled) { background: var(--ink-2); color: var(--paper); border-color: var(--ink-2); }
+
+  /* File cards */
+  .files { display: flex; flex-direction: column; gap: 0; }
+  .file {
+    border-bottom: 1px solid var(--rule);
+    padding: 20px 0;
+    display: grid;
+    grid-template-columns: 1fr auto;
+    gap: 16px;
+    align-items: start;
+  }
+  .file:first-child { border-top: 1px solid var(--rule); }
+  .file-head { display: flex; flex-direction: column; gap: 10px; min-width: 0; }
+
+  .file-name-row {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    min-width: 0;
+  }
+  .file-name {
+    font-family: 'JetBrains Mono', 'SF Mono', Menlo, Consolas, monospace;
+    font-size: 14px;
+    font-weight: 600;
+    color: var(--ink);
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .status-pill {
+    display: inline-block;
+    padding: 2px 8px;
+    font-size: 10px;
+    letter-spacing: 0.12em;
+    text-transform: uppercase;
+    font-weight: 700;
+    background: var(--paper-2);
+    color: var(--muted);
+    border: 1px solid var(--rule);
+    flex-shrink: 0;
+  }
+  .status-pill.done { background: var(--ok); color: var(--paper); border-color: var(--ok); }
+  .status-pill.working { background: var(--warn); color: white; border-color: var(--warn); }
+  .status-pill.error { background: var(--err); color: white; border-color: var(--err); }
+
+  /* Token comparison strip */
+  .compare {
+    display: grid;
+    grid-template-columns: 1fr auto 1fr auto 1fr;
+    gap: 10px;
+    align-items: center;
+    background: var(--paper-2);
+    padding: 12px 16px;
+    border: 1px solid var(--rule);
+    font-family: 'JetBrains Mono', 'SF Mono', Menlo, Consolas, monospace;
+  }
+  .compare-cell .compare-label {
+    font-size: 9px;
+    text-transform: uppercase;
+    letter-spacing: 0.15em;
+    color: var(--muted);
+    margin-bottom: 3px;
+  }
+  .compare-cell .compare-value {
+    font-size: 18px;
+    font-weight: 700;
+    color: var(--ink);
+    line-height: 1;
+  }
+  .compare-cell .compare-sub {
+    font-size: 10px;
+    color: var(--muted);
+    margin-top: 3px;
+  }
+  .compare-cell.raw .compare-value { color: var(--err); }
+  .compare-cell.md .compare-value { color: var(--ok-2); }
+  .compare-cell.saved .compare-value { color: var(--accent); font-size: 22px; }
+  .compare-cell.saved .compare-pct {
+    display: inline-block;
+    background: var(--accent);
+    color: white;
+    padding: 1px 6px;
+    font-size: 10px;
+    margin-left: 6px;
+    font-weight: 700;
+    letter-spacing: 0.05em;
+    vertical-align: 2px;
+  }
+  .compare-arrow {
+    color: var(--muted);
+    font-size: 14px;
+  }
+  .compare.error-state {
+    grid-template-columns: 1fr;
+    text-align: center;
+    color: var(--err);
+    font-size: 13px;
+  }
+
+  .file-actions { display: flex; gap: 6px; flex-shrink: 0; align-self: start; }
+
+  /* Preview panel */
+  .preview {
+    grid-column: 1 / -1;
+    margin-top: 12px;
+    background: #fdfbf5;
+    border: 1px solid var(--rule);
+    display: none;
+    max-height: 480px;
+    overflow: hidden;
+    flex-direction: column;
+  }
+  .preview.open { display: flex; }
+  .preview-bar {
+    padding: 6px 12px;
+    background: var(--paper-2);
+    border-bottom: 1px solid var(--rule);
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    font-family: 'JetBrains Mono', 'SF Mono', Menlo, Consolas, monospace;
+    font-size: 10px;
+    text-transform: uppercase;
+    letter-spacing: 0.1em;
+    color: var(--muted);
+  }
+  .preview-body {
+    padding: 16px 20px;
+    overflow: auto;
+    font-family: 'JetBrains Mono', 'SF Mono', Menlo, Consolas, monospace;
+    font-size: 12.5px;
+    line-height: 1.6;
+    white-space: pre-wrap;
+    word-break: break-word;
+    color: var(--ink);
+    flex: 1;
+  }
+
+  .empty-state {
+    padding: 60px 20px;
+    text-align: center;
+    color: var(--muted);
+    font-family: 'JetBrains Mono', 'SF Mono', Menlo, Consolas, monospace;
+    font-size: 12px;
+    text-transform: uppercase;
+    letter-spacing: 0.15em;
+  }
+
+  /* Explainer */
+  .explainer {
+    margin-top: 24px;
+    padding: 20px 24px;
+    background: var(--paper-2);
+    border-left: 3px solid var(--ink);
+    font-size: 14px;
+    color: var(--ink-2);
+    line-height: 1.65;
+  }
+  .explainer h3 {
+    font-family: 'JetBrains Mono', 'SF Mono', Menlo, Consolas, monospace;
+    font-size: 11px;
+    text-transform: uppercase;
+    letter-spacing: 0.15em;
+    color: var(--ink);
+    margin-bottom: 8px;
+  }
+  .explainer code {
+    background: var(--paper);
+    padding: 1px 5px;
+    font-family: 'JetBrains Mono', 'SF Mono', Menlo, Consolas, monospace;
+    font-size: 12.5px;
+    border: 1px solid var(--rule);
+  }
+
+  /* Footer */
+  footer {
+    margin-top: 60px;
+    padding-top: 20px;
+    border-top: 1px solid var(--rule);
+    font-family: 'JetBrains Mono', 'SF Mono', Menlo, Consolas, monospace;
+    font-size: 11px;
+    color: var(--muted);
+    display: flex;
+    justify-content: space-between;
+    flex-wrap: wrap;
+    gap: 12px;
+  }
+  footer a { color: var(--accent); text-decoration: none; }
+  footer a:hover { text-decoration: underline; }
+
+  /* Toast */
+  .toast {
+    position: fixed;
+    bottom: 24px;
+    left: 50%;
+    transform: translateX(-50%) translateY(80px);
+    background: var(--ink);
+    color: var(--paper);
+    padding: 10px 18px;
+    font-family: 'JetBrains Mono', 'SF Mono', Menlo, Consolas, monospace;
+    font-size: 12px;
+    letter-spacing: 0.05em;
+    transition: transform 0.2s ease;
+    z-index: 100;
+  }
+  .toast.show { transform: translateX(-50%) translateY(0); }
+
+  @media (max-width: 780px) {
+    .hero-grid {
+      grid-template-columns: 1fr 1fr;
+      gap: 20px;
+    }
+    .hero-arrow { display: none; }
+    .compare {
+      grid-template-columns: 1fr 1fr 1fr;
+    }
+    .compare-arrow { display: none; }
+  }
+
+  @media (max-width: 600px) {
+    .wrap { padding: 24px 16px 60px; }
+    .file { grid-template-columns: 1fr; }
+    .file-actions { flex-wrap: wrap; }
+    .drop { padding: 40px 20px; }
+    .savings-hero { padding: 24px 20px; }
+    .hero-cell.savings .number { font-size: 32px; }
+    .compare { grid-template-columns: 1fr; gap: 10px; text-align: left; }
+  }
+</style>
+</head>
+<body>
+
+<div class="wrap">
+  <header>
+    <div>
+      <div class="brand">md forge</div>
+      <div class="brand-sub">files → markdown · save LLM tokens</div>
+    </div>
+    <div class="meta">
+      <div>100% in-browser · nothing uploaded</div>
+      <div>tokens: <span class="tokenizer-badge" id="tokenizerBadge">loading…</span></div>
+    </div>
+  </header>
+
+  <!-- Savings dashboard -->
+  <div class="savings-hero" id="savingsHero">
+    <div class="hero-eyebrow">Tokens you'd save by using markdown instead of raw files</div>
+    <div class="hero-grid">
+      <div class="hero-cell savings">
+        <div class="label">Tokens saved</div>
+        <div class="number" id="heroSaved">0</div>
+        <div class="sub" id="heroSavedPct">0% reduction</div>
+      </div>
+      <div class="hero-cell raw">
+        <div class="label">Raw file tokens</div>
+        <div class="number" id="heroRaw">0</div>
+        <div class="sub">if sent as-is</div>
+      </div>
+      <div class="hero-arrow">→</div>
+      <div class="hero-cell">
+        <div class="label">Markdown tokens</div>
+        <div class="number" id="heroMd">0</div>
+        <div class="sub">clean output</div>
+      </div>
+    </div>
+    <div class="hero-cost-row">
+      <span class="cost-label">Est. cost saved</span>
+      <span class="cost-value" id="heroCost">$0.00</span>
+      <span class="cost-label">at</span>
+      <input type="number" class="rate-input" id="rateInput" value="3" step="0.10" min="0" />
+      <span class="cost-label">/ 1M input tokens</span>
+      <button class="rate-preset" data-rate="0.15">GPT-4o mini</button>
+      <button class="rate-preset" data-rate="2.50">GPT-4o</button>
+      <button class="rate-preset active" data-rate="3">Claude Sonnet</button>
+      <button class="rate-preset" data-rate="15">Claude Opus</button>
+    </div>
+  </div>
+
+  <div class="drop" id="drop">
+    <input type="file" id="fileInput" multiple />
+    <div class="drop-title">Drop files here</div>
+    <div class="drop-hint">or <span class="accent-key">click to browse</span> · batches welcome</div>
+  </div>
+
+  <div class="support-strip">
+    <div><strong>Supports:</strong></div>
+    <div>.pdf</div>
+    <div>.docx</div>
+    <div>.xlsx / .xls</div>
+    <div>.csv / .tsv</div>
+    <div>.html / .htm</div>
+    <div>.json</div>
+    <div>.xml</div>
+    <div>.md / .txt</div>
+    <div>.rtf</div>
+    <div>.pptx</div>
+  </div>
+
+  <div class="section-head">
+    <h2>converted files</h2>
+    <div class="bulk-actions">
+      <button class="btn btn-ghost" id="clearBtn" disabled>Clear all</button>
+      <button class="btn btn-accent" id="downloadAllBtn" disabled>Download all as ZIP</button>
+    </div>
+  </div>
+
+  <div class="files" id="files">
+    <div class="empty-state" id="emptyState">No files yet · drop something above</div>
+  </div>
+
+  <div class="explainer">
+    <h3>How the comparison works</h3>
+    <p>
+      <strong>Raw tokens</strong> = tokens for the file's content if you sent it directly to an LLM as text. For text-based files (JSON, HTML, CSV) that's the file's own contents. For binary files (PDF, DOCX, XLSX, PPTX) that's the underlying <code>XML</code> or <code>base64</code> representation — which is what you'd need to include if the API doesn't natively accept the file type.
+    </p>
+    <p style="margin-top:10px;">
+      <strong>Markdown tokens</strong> = the clean output this tool produces — headings, tables, and text with all the formatting overhead stripped away. Token counts use the <code>cl100k_base</code> tokenizer (GPT-4 / GPT-3.5-turbo), which is a solid proxy for most modern models including Claude.
+    </p>
+  </div>
+
+  <footer>
+    <div>Client-side conversion — nothing leaves your browser</div>
+    <div>tokenizer: gpt-tokenizer (cl100k_base)</div>
+  </footer>
+</div>
+
+<div class="toast" id="toast"></div>
+
+<script>
+// pdf.js worker config
+pdfjsLib.GlobalWorkerOptions.workerSrc = 'https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.worker.min.js';
+
+const state = {
+  files: [],
+  rate: 3, // $ per 1M tokens
+};
+
+const $ = (id) => document.getElementById(id);
+const drop = $('drop');
+const fileInput = $('fileInput');
+const filesEl = $('files');
+const clearBtn = $('clearBtn');
+const downloadAllBtn = $('downloadAllBtn');
+const savingsHero = $('savingsHero');
+const heroSaved = $('heroSaved');
+const heroSavedPct = $('heroSavedPct');
+const heroRaw = $('heroRaw');
+const heroMd = $('heroMd');
+const heroCost = $('heroCost');
+const rateInput = $('rateInput');
+const tokenizerBadge = $('tokenizerBadge');
+const toast = $('toast');
+
+// ---------- Tokenizer ----------
+function countTokens(text) {
+  if (!text) return 0;
+  if (window.__tokenize) {
+    try { return window.__tokenize(text); } catch { }
+  }
+  // Fallback approximation
+  return Math.ceil(text.length / 4);
+}
+
+document.addEventListener('tokenizer-status', () => {
+  if (window.__tokenizerReady) {
+    tokenizerBadge.textContent = 'cl100k · exact';
+    tokenizerBadge.classList.add('real');
+    // Recount any already-loaded files
+    for (const f of state.files) {
+      if (f.status === 'done') {
+        f.rawTokens = countTokens(f.rawText || '');
+        f.mdTokens = countTokens(f.markdown || '');
+      }
+    }
+    render();
+  } else {
+    tokenizerBadge.textContent = 'approx · chars÷4';
+  }
+});
+
+// Timeout fallback in case module load hangs
+setTimeout(() => {
+  if (!window.__tokenizerReady && tokenizerBadge.textContent === 'loading…') {
+    tokenizerBadge.textContent = 'approx · chars÷4';
+  }
+}, 5000);
+
+// ---------- Utilities ----------
+function fmtBytes(n) {
+  if (n < 1024) return n + ' B';
+  if (n < 1024 * 1024) return (n / 1024).toFixed(1) + ' KB';
+  return (n / (1024 * 1024)).toFixed(2) + ' MB';
+}
+function fmtNum(n) { return n.toLocaleString('en-US'); }
+function fmtCost(dollars) {
+  if (dollars < 0.01) return '$' + dollars.toFixed(4);
+  if (dollars < 1) return '$' + dollars.toFixed(3);
+  return '$' + dollars.toFixed(2);
+}
+function showToast(msg) {
+  toast.textContent = msg;
+  toast.classList.add('show');
+  clearTimeout(showToast._t);
+  showToast._t = setTimeout(() => toast.classList.remove('show'), 2200);
+}
+function baseName(name) {
+  const dot = name.lastIndexOf('.');
+  return dot > 0 ? name.slice(0, dot) : name;
+}
+function ext(name) {
+  const dot = name.lastIndexOf('.');
+  return dot > 0 ? name.slice(dot + 1).toLowerCase() : '';
+}
+function sanitizeMdFilename(name) {
+  return baseName(name).replace(/[^a-z0-9\-_.]+/gi, '_') + '.md';
+}
+
+// ---------- Turndown ----------
+const turndown = new TurndownService({
+  headingStyle: 'atx',
+  codeBlockStyle: 'fenced',
+  bulletListMarker: '-',
+  emDelimiter: '_',
+});
+
+// ---------- File converters ----------
+// Returns { markdown, rawText } — rawText is used for the "before" token count.
+async function convertFile(file) {
+  const e = ext(file.name);
+  const name = file.name;
+
+  if (['md', 'markdown', 'txt', 'log'].includes(e)) {
+    const t = await file.text();
+    return { markdown: t, rawText: t };
+  }
+
+  if (['html', 'htm'].includes(e)) {
+    const html = await file.text();
+    return { markdown: turndown.turndown(html), rawText: html };
+  }
+
+  if (e === 'json') {
+    const text = await file.text();
+    try {
+      const parsed = JSON.parse(text);
+      const md = '```json\n' + JSON.stringify(parsed, null, 2) + '\n```\n';
+      return { markdown: md, rawText: text };
+    } catch {
+      return { markdown: '```json\n' + text + '\n```\n', rawText: text };
+    }
+  }
+
+  if (['xml', 'yaml', 'yml', 'toml', 'ini', 'conf', 'cfg'].includes(e)) {
+    const text = await file.text();
+    return { markdown: '```' + e + '\n' + text + '\n```\n', rawText: text };
+  }
+
+  if (['js', 'ts', 'jsx', 'tsx', 'py', 'rb', 'go', 'rs', 'java', 'c', 'cpp', 'h', 'cs', 'php', 'sh', 'sql', 'css', 'scss'].includes(e)) {
+    const text = await file.text();
+    return { markdown: '```' + e + '\n' + text + '\n```\n', rawText: text };
+  }
+
+  if (['csv', 'tsv'].includes(e)) {
+    const text = await file.text();
+    return { markdown: csvToMarkdown(text, e === 'tsv' ? '\t' : ','), rawText: text };
+  }
+
+  if (e === 'docx') {
+    const buffer = await file.arrayBuffer();
+    const result = await mammoth.convertToHtml({ arrayBuffer: buffer });
+    const md = turndown.turndown(result.value);
+    // Raw representation: the XML inside the .docx
+    const zip = await JSZip.loadAsync(buffer);
+    let rawXml = '';
+    const docXml = zip.file('word/document.xml');
+    if (docXml) rawXml = await docXml.async('string');
+    return { markdown: md, rawText: rawXml || result.value };
+  }
+
+  if (e === 'pdf') {
+    const buffer = await file.arrayBuffer();
+    const pdf = await pdfjsLib.getDocument({ data: buffer }).promise;
+    let md = '';
+    for (let i = 1; i <= pdf.numPages; i++) {
+      const page = await pdf.getPage(i);
+      const content = await page.getTextContent();
+      const lines = {};
+      for (const item of content.items) {
+        const y = Math.round(item.transform[5]);
+        if (!lines[y]) lines[y] = [];
+        lines[y].push(item.str);
+      }
+      const sortedY = Object.keys(lines).map(Number).sort((a, b) => b - a);
+      const pageText = sortedY.map(y => lines[y].join(' ').trim()).filter(Boolean).join('\n');
+      if (pdf.numPages > 1) md += `\n## Page ${i}\n\n`;
+      md += pageText + '\n';
+    }
+    // Raw representation for PDFs: base64 of the file (that's what you'd need
+    // to send to a text-only API).
+    const rawText = await fileToBase64(file);
+    return { markdown: md.trim() + '\n', rawText };
+  }
+
+  if (['xlsx', 'xls', 'xlsm', 'ods'].includes(e)) {
+    const buffer = await file.arrayBuffer();
+    const workbook = XLSX.read(buffer, { type: 'array' });
+    let md = '';
+    let rawXml = '';
+    for (const sheetName of workbook.SheetNames) {
+      const sheet = workbook.Sheets[sheetName];
+      const csv = XLSX.utils.sheet_to_csv(sheet);
+      if (!csv.trim()) continue;
+      if (workbook.SheetNames.length > 1) md += `\n## ${sheetName}\n\n`;
+      md += csvToMarkdown(csv, ',') + '\n';
+    }
+    // Raw: get sheet XMLs from the zip
+    try {
+      const zip = await JSZip.loadAsync(buffer);
+      const sheetFiles = Object.keys(zip.files).filter(k => /^xl\/worksheets\/sheet\d+\.xml$/.test(k));
+      for (const sf of sheetFiles) {
+        rawXml += await zip.file(sf).async('string');
+      }
+    } catch {
+      rawXml = await fileToBase64(file);
+    }
+    return { markdown: md.trim() + '\n', rawText: rawXml };
+  }
+
+  if (e === 'rtf') {
+    const text = await file.text();
+    return { markdown: rtfToText(text), rawText: text };
+  }
+
+  if (e === 'pptx') {
+    const buffer = await file.arrayBuffer();
+    const zip = await JSZip.loadAsync(buffer);
+    const slideFiles = Object.keys(zip.files)
+      .filter(name => /^ppt\/slides\/slide\d+\.xml$/.test(name))
+      .sort((a, b) => parseInt(a.match(/slide(\d+)/)[1]) - parseInt(b.match(/slide(\d+)/)[1]));
+    let md = '';
+    let rawXml = '';
+    for (let i = 0; i < slideFiles.length; i++) {
+      const xml = await zip.file(slideFiles[i]).async('string');
+      rawXml += xml;
+      const texts = [];
+      const regex = /<a:t[^>]*>([^<]*)<\/a:t>/g;
+      let m;
+      while ((m = regex.exec(xml)) !== null) texts.push(m[1]);
+      md += `\n## Slide ${i + 1}\n\n` + texts.join('\n') + '\n';
+    }
+    return { markdown: md.trim() + '\n', rawText: rawXml };
+  }
+
+  if (['png', 'jpg', 'jpeg', 'gif', 'webp', 'svg', 'bmp'].includes(e)) {
+    const md = `# ${name}\n\n> Image file (${e.toUpperCase()}): binary content cannot be converted to markdown client-side. Use a vision model or OCR tool.\n`;
+    const rawText = await fileToBase64(file);
+    return { markdown: md, rawText };
+  }
+
+  // Fallback: try as text
+  try {
+    const text = await file.text();
+    if (text) return { markdown: text, rawText: text };
+  } catch {}
+
+  throw new Error(`Unsupported file type: .${e}`);
+}
+
+async function fileToBase64(file) {
+  return new Promise((res, rej) => {
+    const r = new FileReader();
+    r.onload = () => {
+      const s = r.result;
+      const comma = s.indexOf(',');
+      res(comma >= 0 ? s.slice(comma + 1) : s);
+    };
+    r.onerror = () => rej(new Error('Read failed'));
+    r.readAsDataURL(file);
+  });
+}
+
+function csvToMarkdown(text, delim) {
+  const parsed = Papa.parse(text.trim(), { delimiter: delim, skipEmptyLines: true });
+  const rows = parsed.data;
+  if (!rows.length) return '';
+  const header = rows[0].map(cell => escapeCell(cell));
+  const body = rows.slice(1);
+  let md = '| ' + header.join(' | ') + ' |\n';
+  md += '|' + header.map(() => '---').join('|') + '|\n';
+  for (const row of body) {
+    const padded = [...row];
+    while (padded.length < header.length) padded.push('');
+    md += '| ' + padded.slice(0, header.length).map(escapeCell).join(' | ') + ' |\n';
+  }
+  return md;
+}
+function escapeCell(s) {
+  return String(s ?? '').replace(/\|/g, '\\|').replace(/\n/g, ' ').trim();
+}
+function rtfToText(rtf) {
+  return rtf
+    .replace(/\\'([0-9a-f]{2})/gi, (_, h) => String.fromCharCode(parseInt(h, 16)))
+    .replace(/\\par[d]?/g, '\n')
+    .replace(/\\line/g, '\n')
+    .replace(/\\tab/g, '\t')
+    .replace(/\{\\\*?\\[^{}]+\}/g, '')
+    .replace(/\\[a-z]+\d*\s?/g, '')
+    .replace(/[{}]/g, '')
+    .replace(/\n{3,}/g, '\n\n')
+    .trim();
+}
+
+// ---------- Pipeline ----------
+async function handleFiles(fileList) {
+  const arr = Array.from(fileList);
+  for (const file of arr) {
+    const id = crypto.randomUUID();
+    const entry = {
+      id,
+      name: file.name,
+      originalSize: file.size,
+      rawText: '',
+      rawTokens: 0,
+      markdown: '',
+      mdSize: 0,
+      mdTokens: 0,
+      status: 'working',
+      error: null,
+      previewOpen: false,
+    };
+    state.files.push(entry);
+    render();
+
+    try {
+      const { markdown, rawText } = await convertFile(file);
+      entry.markdown = markdown;
+      entry.rawText = rawText;
+      entry.mdSize = new Blob([markdown]).size;
+      entry.mdTokens = countTokens(markdown);
+      entry.rawTokens = countTokens(rawText);
+      entry.status = 'done';
+    } catch (err) {
+      entry.status = 'error';
+      entry.error = err.message || 'Conversion failed';
+    }
+    render();
+  }
+}
+
+// ---------- Rendering ----------
+function render() {
+  // Hero updates
+  const done = state.files.filter(f => f.status === 'done');
+  const totalRaw = done.reduce((a, f) => a + f.rawTokens, 0);
+  const totalMd = done.reduce((a, f) => a + f.mdTokens, 0);
+  const totalSaved = Math.max(0, totalRaw - totalMd);
+  const pct = totalRaw > 0 ? Math.round((totalSaved / totalRaw) * 100) : 0;
+  const costSaved = (totalSaved / 1_000_000) * state.rate;
+
+  if (done.length > 0) {
+    savingsHero.classList.add('visible');
+    heroSaved.textContent = fmtNum(totalSaved);
+    heroSavedPct.textContent = pct + '% reduction';
+    heroRaw.textContent = fmtNum(totalRaw);
+    heroMd.textContent = fmtNum(totalMd);
+    heroCost.textContent = fmtCost(costSaved);
+  } else {
+    savingsHero.classList.remove('visible');
+  }
+
+  clearBtn.disabled = state.files.length === 0;
+  downloadAllBtn.disabled = done.length === 0;
+
+  if (state.files.length === 0) {
+    filesEl.innerHTML = '<div class="empty-state" id="emptyState">No files yet · drop something above</div>';
+    return;
+  }
+
+  filesEl.innerHTML = '';
+  for (const f of state.files) {
+    const el = document.createElement('div');
+    el.className = 'file';
+
+    const saved = Math.max(0, f.rawTokens - f.mdTokens);
+    const filePct = f.rawTokens > 0 ? Math.round((saved / f.rawTokens) * 100) : 0;
+
+    const statusPill = f.status === 'done'
+      ? '<span class="status-pill done">ready</span>'
+      : f.status === 'working'
+        ? '<span class="status-pill working">working</span>'
+        : '<span class="status-pill error">error</span>';
+
+    let compareBlock;
+    if (f.status === 'done') {
+      compareBlock = `
+        <div class="compare">
+          <div class="compare-cell raw">
+            <div class="compare-label">Raw file</div>
+            <div class="compare-value">${fmtNum(f.rawTokens)}</div>
+            <div class="compare-sub">${fmtBytes(f.originalSize)} · tokens if sent as-is</div>
+          </div>
+          <div class="compare-arrow">→</div>
+          <div class="compare-cell md">
+            <div class="compare-label">Markdown</div>
+            <div class="compare-value">${fmtNum(f.mdTokens)}</div>
+            <div class="compare-sub">${fmtBytes(f.mdSize)} · clean output</div>
+          </div>
+          <div class="compare-arrow">=</div>
+          <div class="compare-cell saved">
+            <div class="compare-label">Saved</div>
+            <div class="compare-value">${fmtNum(saved)}<span class="compare-pct">${filePct}%</span></div>
+            <div class="compare-sub">≈ ${fmtCost((saved / 1_000_000) * state.rate)} at $${state.rate}/M</div>
+          </div>
+        </div>
+      `;
+    } else if (f.status === 'error') {
+      compareBlock = `<div class="compare error-state">${escapeHtml(f.error)}</div>`;
+    } else {
+      compareBlock = `<div class="compare error-state" style="color:var(--warn)">Converting…</div>`;
+    }
+
+    const actions = f.status === 'done'
+      ? `
+        <button class="btn btn-ghost" data-act="preview" data-id="${f.id}">${f.previewOpen ? 'Hide' : 'Preview'}</button>
+        <button class="btn btn-ghost" data-act="copy" data-id="${f.id}">Copy</button>
+        <button class="btn" data-act="download" data-id="${f.id}">Download .md</button>
+        <button class="btn btn-ghost" data-act="remove" data-id="${f.id}">×</button>
+      `
+      : `<button class="btn btn-ghost" data-act="remove" data-id="${f.id}">×</button>`;
+
+    el.innerHTML = `
+      <div class="file-head">
+        <div class="file-name-row">
+          ${statusPill}
+          <div class="file-name">${escapeHtml(f.name)}</div>
+        </div>
+        ${compareBlock}
+      </div>
+      <div class="file-actions">${actions}</div>
+      <div class="preview ${f.previewOpen ? 'open' : ''}" data-preview="${f.id}">
+        <div class="preview-bar">
+          <span>preview · ${escapeHtml(sanitizeMdFilename(f.name))}</span>
+          <span>${fmtNum(f.mdTokens)} tokens</span>
+        </div>
+        <div class="preview-body">${escapeHtml(f.markdown || '')}</div>
+      </div>
+    `;
+    filesEl.appendChild(el);
+  }
+}
+
+function escapeHtml(s) {
+  return String(s).replace(/[&<>"']/g, c => ({
+    '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;'
+  })[c]);
+}
+
+// ---------- Events ----------
+filesEl.addEventListener('click', async (e) => {
+  const btn = e.target.closest('button[data-act]');
+  if (!btn) return;
+  const id = btn.dataset.id;
+  const act = btn.dataset.act;
+  const file = state.files.find(f => f.id === id);
+  if (!file) return;
+
+  if (act === 'preview') {
+    file.previewOpen = !file.previewOpen;
+    render();
+  } else if (act === 'copy') {
+    try {
+      await navigator.clipboard.writeText(file.markdown);
+      showToast('Copied markdown to clipboard');
+    } catch {
+      showToast('Copy failed');
+    }
+  } else if (act === 'download') {
+    const blob = new Blob([file.markdown], { type: 'text/markdown' });
+    saveAs(blob, sanitizeMdFilename(file.name));
+  } else if (act === 'remove') {
+    state.files = state.files.filter(f => f.id !== id);
+    render();
+  }
+});
+
+clearBtn.addEventListener('click', () => { state.files = []; render(); });
+
+downloadAllBtn.addEventListener('click', async () => {
+  const zip = new JSZip();
+  const done = state.files.filter(f => f.status === 'done');
+  for (const f of done) zip.file(sanitizeMdFilename(f.name), f.markdown);
+  const blob = await zip.generateAsync({ type: 'blob' });
+  saveAs(blob, 'md-forge-output.zip');
+  showToast(`Zipped ${done.length} file${done.length === 1 ? '' : 's'}`);
+});
+
+// Rate input & presets
+rateInput.addEventListener('input', () => {
+  const v = parseFloat(rateInput.value);
+  if (!isNaN(v) && v >= 0) {
+    state.rate = v;
+    document.querySelectorAll('.rate-preset').forEach(b => b.classList.remove('active'));
+    render();
+  }
+});
+document.querySelectorAll('.rate-preset').forEach(btn => {
+  btn.addEventListener('click', () => {
+    const rate = parseFloat(btn.dataset.rate);
+    state.rate = rate;
+    rateInput.value = rate;
+    document.querySelectorAll('.rate-preset').forEach(b => b.classList.remove('active'));
+    btn.classList.add('active');
+    render();
+  });
+});
+
+// Drop zone
+drop.addEventListener('click', () => fileInput.click());
+fileInput.addEventListener('change', (e) => {
+  if (e.target.files.length) handleFiles(e.target.files);
+  fileInput.value = '';
+});
+['dragenter', 'dragover'].forEach(evt => {
+  drop.addEventListener(evt, (e) => {
+    e.preventDefault(); e.stopPropagation();
+    drop.classList.add('dragover');
+  });
+});
+['dragleave', 'drop'].forEach(evt => {
+  drop.addEventListener(evt, (e) => {
+    e.preventDefault(); e.stopPropagation();
+    if (evt === 'dragleave' && e.target !== drop) return;
+    drop.classList.remove('dragover');
+  });
+});
+drop.addEventListener('drop', (e) => {
+  const files = e.dataTransfer.files;
+  if (files && files.length) handleFiles(files);
+});
+window.addEventListener('dragover', (e) => e.preventDefault());
+window.addEventListener('drop', (e) => e.preventDefault());
+
+render();
+</script>
+
+</body>
+</html>

@@ -1,0 +1,12 @@
+{
+  "name": "md-forge",
+  "version": "1.0.0",
+  "description": "Convert files to markdown in the browser — for lean LLM prompts",
+  "private": true,
+  "scripts": {
+    "dev": "npx serve .",
+    "start": "npx serve ."
+  },
+  "keywords": ["markdown", "llm", "converter", "pdf", "docx", "tokens"],
+  "license": "MIT"
+}
